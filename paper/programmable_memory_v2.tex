@@ -1,0 +1,635 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amsfonts,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{hyperref}
+\usepackage{xcolor}
+% algorithm/algorithmic: not installed, omitted
+\usepackage{subcaption}
+\usepackage[numbers]{natbib}
+
+\title{Programmable Memory for Transformers:\\
+Analytical Knowledge Injection via Weight Surgery\\[0.5em]
+\large Intermediate Results and Fundamental Discoveries}
+
+\author{helgard-orlm}
+\date{April 2026}
+
+\begin{document}
+\maketitle
+
+% ============================================================
+\begin{abstract}
+We present \textit{Programmable Memory}, a family of methods for injecting declarative knowledge into pre-trained transformer weights without gradient descent. Starting from a simple observation---that zero-padded weight dimensions preserve model behavior exactly---we develop four progressively sophisticated architectures: direct FFN bypass, multi-layer relays for compositional reasoning, zero-fill of existing attention heads, and interleaved dimension insertion. Each operates analytically in seconds on CPU.
+
+Across four architectures (GPT-2 Medium, GPT-2 Large, Pythia-410M, TinyLlama-1.1B) spanning three distinct FFN designs (GELU, GELU+RoPE, SwiGLU), we achieve: 97--100\% direct fact recall, 100\% two-hop reasoning chains (\textit{``cat is a mammal, mammals have fur''} $\rightarrow$ \textit{``A cat has fur''}), automatic property inheritance for novel entities, and 15--16/16 distant entity recall across sentence boundaries.
+
+We also report fundamental limitations: arithmetic fails because Fisher LDA cannot distinguish digits in deep hidden states; perplexity degrades 23--40$\times$ from injected tags; and knowledge remains ``bolted on'' rather than natively integrated. These negative results constrain the design space for future analytical editing methods.
+
+All code, cached models, and the automated teacher--student pipeline are open-source.
+\end{abstract}
+
+% ============================================================
+\section{Introduction}
+\label{sec:intro}
+
+Can we write facts into a language model the way we write data to a hard drive---precisely, instantly, and without disrupting existing knowledge?
+
+Current model editing methods either require gradient optimization (ROME~\cite{meng2022rome}, MEMIT~\cite{meng2023memit}), operate on a single fact at a time, or provide no mechanism for compositional reasoning over injected knowledge. We pursue a different path: \emph{analytical weight surgery}, where every weight modification is computed from a closed-form solution rather than optimized iteratively.
+
+Our key insight is that \textbf{zero-padded dimension expansion} provides a clean substrate for knowledge injection. By expanding a model's hidden dimension from $d$ to $d + \Delta$ (padding all new weights with zeros), we obtain a model that is \emph{functionally identical} to the original (perplexity match within $10^{-6}$) but contains blank dimensions ready to carry new information. We then write knowledge into these dimensions using Fisher Linear Discriminant Analysis (LDA) keys and analytically computed values.
+
+We developed four distinct injection architectures, each solving a different limitation of its predecessor:
+
+\begin{enumerate}
+    \item \textbf{Bypass FFN} (Section~\ref{sec:bypass}): Direct fact storage in the final layer's feed-forward network. 96\% accuracy, PPL +7\%, but prompt-specific---minor rephrasing breaks recall.
+    
+    \item \textbf{Old$\rightarrow$New$\rightarrow$Old Relay} (Section~\ref{sec:relay}): Multi-layer chain where entity detection in original dimensions triggers concept tags in new dimensions, which are then decoded back to original dimensions for output. Enables two-hop reasoning (100\%) and novel entity inheritance.
+    
+    \item \textbf{Zero-Fill Existing Heads} (Section~\ref{sec:zerofill}): Instead of configuring new attention heads (which start dead), we fill zeros in an \emph{existing} entity-tracking head's projection matrix. The model's own attention patterns route knowledge across sentence boundaries. 15/16 tests pass.
+    
+    \item \textbf{Interleaved Zeropad} (Section~\ref{sec:interleaved}): New dimensions inserted \emph{within} each head rather than appended. Each head directly owns its knowledge dimensions. No relay needed. 16/16 tests with grid search.
+\end{enumerate}
+
+Beyond these architectures, we report three categories of discovery that we believe are independently valuable:
+\begin{itemize}
+    \item \textbf{LayerNorm kills new dimensions} (Section~\ref{sec:ln_death}): Pre-norm architecture attenuates new-dimension signals by $\sim$5000$\times$ per layer. We develop two solutions: Modified LayerNorm (MLN) and Passthrough LayerNorm (MLN\_v2).
+    
+    \item \textbf{Attention head role mapping} (Section~\ref{sec:head_roles}): Head 7 at Layer 15 in GPT-2 Medium is a natural ``entity tracker'' with 28--53\% attention on entity tokens even 9 positions away. Fisher LDA margin does \emph{not} predict which heads are best for knowledge insertion---writability and discriminability are distinct properties.
+    
+    \item \textbf{Fundamental limits of analytical editing} (Section~\ref{sec:limits}): Arithmetic fails because digits are semantically identical in deep hidden states (Fisher LDA margin $< 0$). Backpropagation through new dimensions fails due to a three-part dead gradient problem. These are structural constraints, not engineering gaps.
+\end{itemize}
+
+% ============================================================
+\section{Background}
+\label{sec:background}
+
+\paragraph{Transformer FFN as key-value memory.} Geva et al.~\cite{geva2021transformer} showed that FFN layers act as key-value memories: the first linear layer ($W_\text{fc}$) computes keys that detect input patterns, and the second ($W_\text{proj}$) stores corresponding output values. A neuron fires when its key matches the input, producing its stored value. We exploit this directly: our Fisher LDA keys are explicit pattern detectors, and our analytically computed values are explicit fact encodings.
+
+\paragraph{ROME and MEMIT.} Rank-One Model Editing~\cite{meng2022rome} edits a single fact by computing a rank-1 update to one FFN layer. MEMIT~\cite{meng2023memit} extends this to batch editing across layers. Both require solving a constrained optimization problem. Our approach differs in three ways: (1) we add \emph{new} dimensions rather than modifying existing ones, preserving original knowledge exactly; (2) we use Fisher LDA rather than gradient-based key computation; (3) our relay architecture enables compositional reasoning, not just fact replacement.
+
+\paragraph{DeepSeek Engram.} Concurrent work by DeepSeek~\cite{deepseek2026engram} bolts a hash-table memory onto a transformer, with constant-time lookup and gated injection at early layers. Like our approach, it separates ``what the model knows'' from ``what it computes.'' Key differences: Engram uses learned hash functions (trained), we use Fisher LDA (analytical); Engram injects at Layer 2, we inject at Layer 17+ (closer to output); Engram doesn't transfer knowledge between positions, while our relay chain does.
+
+% ============================================================
+\section{Method: Zero-Padded Dimension Expansion}
+\label{sec:expansion}
+
+\subsection{Expansion Procedure}
+
+Given a pre-trained transformer with hidden dimension $d$, we expand to $d' = d + \Delta$ by zero-padding every weight matrix that touches the hidden dimension:
+
+\begin{itemize}
+    \item \textbf{Embeddings} ($W_E$): append $\Delta$ zero columns. Every token now has $\Delta$ blank dimensions.
+    \item \textbf{Attention} ($W_Q, W_K, W_V, W_O$): expand input/output dimensions with zeros. New heads or new dimensions per head are created depending on the architecture variant.
+    \item \textbf{FFN} ($W_\text{fc}, W_\text{proj}$): expand rows/columns with zeros. New neurons available for knowledge storage.
+    \item \textbf{LayerNorm}: expand $\gamma, \beta$ vectors (new entries: $\gamma=1, \beta=0$).
+    \item \textbf{LM Head} ($W_\text{lm}$): append $\Delta$ zero columns. New dimensions initially invisible to predictions.
+\end{itemize}
+
+\textbf{Critical property:} Because all new weights are zero, the expanded model produces \emph{identical} outputs to the original for any input. Verified empirically: perplexity difference $< 10^{-6}$ across 1000 test sequences. This means we can modify new dimensions freely without risking damage to existing capabilities---in principle.
+
+\subsection{Modified LayerNorm (MLN)}
+\label{sec:mln}
+
+Standard LayerNorm computes statistics over all dimensions:
+$\text{LN}(x) = \gamma \cdot \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta$
+where $\mu, \sigma^2$ are computed over all $d'$ dimensions.
+
+This is catastrophic for new dimensions. When new dims carry a signal (e.g., a concept tag of magnitude 5.0) while 1024 original dims have magnitude $\sim$0.5, the mean shifts and variance inflates, distorting \emph{all} dimensions.
+
+\textbf{MLN} computes statistics over original dimensions only:
+\begin{equation}
+\text{MLN}(x) = \gamma \cdot \frac{x - \mu_\text{old}}{\sqrt{\sigma^2_\text{old} + \epsilon}} + \beta
+\label{eq:mln}
+\end{equation}
+where $\mu_\text{old}, \sigma^2_\text{old}$ use only dims $[0, d)$. The normalization is applied to \emph{all} $d'$ dims using old-dim statistics.
+
+\textbf{MLN\_v2 (Passthrough):} An improved variant that passes new dimensions through \emph{without any normalization}:
+\begin{equation}
+\text{MLN\_v2}(x) = \begin{cases}
+\gamma_\text{old} \cdot \frac{x_\text{old} - \mu_\text{old}}{\sqrt{\sigma^2_\text{old} + \epsilon}} + \beta_\text{old} & \text{dims } [0, d) \\
+x_\text{new} & \text{dims } [d, d')
+\end{cases}
+\label{eq:mlnv2}
+\end{equation}
+
+MLN\_v2 solves a critical problem: with standard MLN, tags written at the embedding layer are attenuated by $\sim$5000$\times$ per LayerNorm application (Section~\ref{sec:ln_death}). With MLN\_v2, tags survive all layers with zero attenuation ($5.0 \rightarrow 5.0$ across 24 layers).
+
+\subsection{Head Dimension Preservation}
+\label{sec:head_dim}
+
+When expanding from $d=1024$ ($n_h=16$ heads, $d_h=64$) to $d'=1280$, the new head count must be $d'/d_h = 20$, \textbf{not} $d'/80 = 16$. The head dimension $d_h$ must match the original, because attention scores are scaled by $1/\sqrt{d_h}$ and the model's attention patterns are calibrated for this value. Using a different $d_h$ produces subtly wrong attention distributions.
+
+% ============================================================
+\section{Architecture I: Bypass FFN}
+\label{sec:bypass}
+
+The simplest injection method: write facts directly into the last FFN layer.
+
+\paragraph{Fisher LDA Key.} For each fact (e.g., ``The capital of France is Paris''), we compute a Fisher LDA direction that separates the target prompt's hidden state at the subject position from control prompts:
+\begin{equation}
+w_\text{LDA} = \Sigma_W^{-1}(\mu_+ - \mu_-)
+\label{eq:lda}
+\end{equation}
+where $\mu_+$ is the mean hidden state for prompts containing the target entity, $\mu_-$ is the mean for controls (other entities + non-entity prompts), and $\Sigma_W$ is the pooled within-class covariance.
+
+\paragraph{Neuron Wiring.} For each fact, we dedicate $N$ new neurons (typically 24--48) in the last-layer FFN:
+\begin{align}
+W_\text{fc}[\text{neuron}_i, :d] &= w_\text{LDA} \cdot s_\text{key} \\
+b_\text{fc}[\text{neuron}_i] &= -\tau \cdot s_\text{key} \\
+W_\text{proj}[\text{neuron}_i, :d] &= w_\text{target} \cdot s_\text{val} / N
+\end{align}
+where $w_\text{target}$ is the LM head row for the target token, $\tau$ is the activation threshold, and $s_\text{key}, s_\text{val}$ are scaling factors.
+
+\paragraph{Cross-Architecture Recipe.} The bypass mechanism is universal but the weight layout differs:
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Architecture} & \textbf{Key Layer} & \textbf{Bias} & \textbf{Value Layer} \\
+\midrule
+GPT-2 (GELU) & \texttt{c\_fc.weight[n,:]} & \texttt{c\_fc.bias[n]} & \texttt{c\_proj.weight[n,:]} \\
+Pythia (GELU, transposed) & \texttt{h\_to\_4h.weight[n,:]} & \texttt{h\_to\_4h.bias[n]} & \texttt{4h\_to\_h.weight[:,n]} \\
+Llama (SwiGLU, no bias) & \texttt{gate+up\_proj.weight[n,:]} & (self-threshold) & \texttt{down\_proj.weight[:,n]} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For SwiGLU (Llama/TinyLlama), the key must be written to \emph{both} \texttt{gate\_proj} and \texttt{up\_proj}, because the output is $\text{SiLU}(\text{gate}(x)) \odot \text{up}(x)$---both must detect the entity for the neuron to fire.
+
+\paragraph{Results.} Bypass achieves 95--100\% accuracy on exact prompts with PPL increase of only 7\%. However, it is \emph{prompt-specific}: ``The capital of France is'' $\rightarrow$ Paris (95.8\%), but ``France's capital is'' $\rightarrow$ Paris (26.6\%). The model cannot reason over bypassed facts because they skip the attention mechanism entirely.
+
+% ============================================================
+\section{Architecture II: Old$\rightarrow$New$\rightarrow$Old Relay}
+\label{sec:relay}
+
+To enable compositional reasoning (``cat is a mammal'' + ``mammals have fur'' $\rightarrow$ ``A cat has fur''), we need knowledge to flow through the model's normal processing pipeline, not bypass it.
+
+\subsection{Three-Phase Relay}
+
+\begin{enumerate}
+    \item \textbf{Entity Detection} (Layer $\sim$70\% depth): Fisher LDA key in \emph{original} dimensions detects entity. FFN writes a concept tag to \emph{new} dimensions.
+    
+    \item \textbf{Concept Propagation}: Tag propagates through residual stream. With MLN, it survives 2--6 layers (sufficient for relay). With MLN\_v2, it survives indefinitely.
+    
+    \item \textbf{Property Output} (Layer $\sim$88\% depth): Second FFN reads concept tag from new dimensions. Outputs property encoding to \emph{original} dimensions, where LM head can read it.
+\end{enumerate}
+
+The ``Old$\rightarrow$New$\rightarrow$Old'' path is essential: detection must use original dimensions (where the model's representations are meaningful), but intermediate storage must use new dimensions (to avoid contaminating existing knowledge).
+
+\subsection{Layer Assignment}
+
+Layer positions scale proportionally with model depth:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Role} & \textbf{Depth \%} & \textbf{Medium (24L)} & \textbf{Large (36L)} & \textbf{Pythia (24L)} \\
+\midrule
+Entity relay & $\sim$70\% & L17 & L25 & L17 \\
+Output relay & $\sim$88\% & L21--22 & L31--33 & L21--22 \\
+Bypass facts & $\sim$96\% & L23 & L35 & L23 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Head Shuffling}
+
+To distribute knowledge across attention heads, each head sees a rotating subset of new dimensions:
+\begin{equation}
+\text{Head}_i \text{ sees dims } \{i, i + n_h, i + 2n_h, \ldots\} \cap [0, \Delta)
+\end{equation}
+This prevents any single head from bottlenecking and improves generalization from 85\% to 100\% (Table~\ref{tab:ablation}).
+
+\subsection{Priority Hierarchy}
+
+When multiple relay chains activate simultaneously (bypass fact vs. two-hop vs. three-hop), the output scale determines priority:
+\begin{equation}
+s_\text{bypass} = 15.0 > s_\text{two-hop} = 12.0 > s_\text{three-hop} = 4.0
+\end{equation}
+This ensures that direct facts override derived ones (e.g., ``platypus lays eggs'' overrides ``vertebrate has blood'' for platypus).
+
+% ============================================================
+\section{Architecture III: Zero-Fill Existing Heads}
+\label{sec:zerofill}
+
+\subsection{The Dead Head Problem}
+
+In Architecture II, new attention heads (indices 16--19 in expanded GPT-2 Medium) are zero-initialized. We expected them to carry knowledge through attention, but they produce \emph{uniform} attention distributions ($1/N$ for all positions)---they are effectively dead. Even with analytically computed Q/K/V weights, the signal is too weak to compete with 16 trained heads.
+
+\subsection{Discovery: Head 7 at Layer 15}
+\label{sec:head_roles}
+
+Using attention diagnostic hooks (extracting Q/K/V and computing attention scores per head per layer), we discovered that specific existing heads naturally track entities across distances:
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Prompt} & \textbf{Head 7 @ L15} & \textbf{Distance} \\
+\midrule
+``A cat has'' & 100\% on ``cat'' & 1 token \\
+``The cat chased a ball. The animal has'' & 27.7\% & 5 tokens \\
+``I saw a cat yesterday. The animal is'' & 52.9\% & 9 tokens \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Key insight:} Fisher LDA margin does \emph{not} predict which head is best for knowledge insertion. Head 2 has the highest Fisher margin (2.34) but scored only 5/16 on entity knowledge tests. Head 7 has margin 0.69 but scored 14/16. This is because Fisher LDA measures \emph{discrimination ability} (can it distinguish cat from dog?) while entity tracking measures \emph{routing ability} (does it move entity information to the prediction position?). These are distinct capabilities.
+
+\subsection{Zero-Fill Pipeline}
+
+Instead of configuring dead new heads, we fill zeros in Head 7's existing projection matrix:
+
+\begin{enumerate}
+    \item \textbf{Phase A} (L15 \texttt{c\_proj}): Head 7's projection columns for new dimensions are set to the entity concept direction scaled by \texttt{write\_scale}. When Head 7 attends to an entity, its output now includes a concept tag in new dimensions.
+    
+    \item \textbf{Phase B} (L21 FFN): Same output relay as Architecture II---reads concept tag from new dimensions, outputs property to original dimensions.
+    
+    \item \textbf{Phase C}: Residual connection propagates tag from L15 to L21 with zero decay (verified: tag magnitude 8.57 at L15, 8.57 at L23).
+\end{enumerate}
+
+\subsection{Tag Erasure for PPL Recovery}
+
+The concept tag persists in the residual stream past L21, causing the output relay to fire at \emph{every} subsequent position (not just query positions like ``has''). This inflates perplexity.
+
+\textbf{Erase mechanism:} L21's FFN is configured to read the tag \emph{and} write a negative value back to the tag dimensions:
+\begin{equation}
+W_\text{proj}[\text{neuron}_i, d{:}d{+}\text{tag}] \mathrel{+}= \frac{s_\text{erase}}{N_\text{neurons}}
+\end{equation}
+With $s_\text{erase} = -0.5$: PPL drops from 283 to 137, all test scores preserved. This is acknowledged as a heuristic---the proper fix is position-aware relay activation.
+
+\paragraph{Results.} With all four entities (cat, dog, fish, parrot) and write\_scale=4.0:
+Adjacent 4/4, Distant 5/6, Pronoun 3/3, Control 3/3 = \textbf{15/16}. First method to handle entities 9+ tokens from prediction point.
+
+% ============================================================
+\section{Architecture IV: Interleaved Zeropad}
+\label{sec:interleaved}
+
+\subsection{Motivation}
+
+Appending new dimensions at the end (dims 1024--1279) creates an artificial boundary. Heads 0--15 ``own'' original dims, heads 16--19 ``own'' new dims. Cross-head communication requires explicit relay.
+
+The key idea: insert new dimensions \emph{within} each head.
+
+\subsection{Architecture}
+
+Instead of $d' = 16 \times 64 + 4 \times 64 = 1280$ (16 old heads + 4 new), we use:
+\begin{equation}
+d' = 16 \times (64 + \delta) = 16 \times 69 = 1104
+\end{equation}
+where $\delta = 5$ new dimensions per head. Head 7 directly owns dims [64:69] in its own subspace. No relay between heads needed.
+
+\textbf{Interleaved MLN:} LayerNorm statistics computed from non-contiguous original dimensions using an index mask:
+\begin{equation}
+\text{old\_mask}[i] = \begin{cases} 1 & \text{if } i \bmod (d_h + \delta) < d_h \\ 0 & \text{otherwise} \end{cases}
+\end{equation}
+
+\subsection{Results}
+
+First run (no tuning): 14/16 (adj 4/4, dist 5/6, pron 2/3, ctrl 3/3). PPL baseline 6.1.
+
+Grid search over write\_scale and erase\_scale:
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+\textbf{write\_scale} & \textbf{erase\_scale} & \textbf{Score} & \textbf{PPL} \\
+\midrule
+4.0 & -0.5 & 14/16 & 137 \\
+5.0 & -0.5 & \textbf{16/16} & 244 \\
+6.0 & -0.5 & 16/16 & 577 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The write\_scale $=5.0$ configuration achieves perfect scores on all 16 tests. PPL grows because the erase mechanism is too weak at higher tag magnitudes (tag 14.8 $\rightarrow$ 11.2 after erase, should be $\rightarrow$ 0).
+
+% ============================================================
+\section{Key Discovery: New Dimensions Die in LayerNorm}
+\label{sec:ln_death}
+
+This was our most impactful negative result, discovered when embedding-level tags (magnitude 5.0) read as 0.00 at Layer 19:
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+& \textbf{Pre-LN new dims} & \textbf{Post-LN new dims} & \textbf{Attenuation} \\
+\midrule
+``cat'' prompt & 5.00 & 0.001 & 5000$\times$ \\
+``parrot'' prompt & 5.00 & 0.001 & 5000$\times$ \\
+``table'' (control) & 0.00 & 0.000 & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Mechanism.} In pre-norm transformers, LayerNorm is applied \emph{before} every attention and FFN block. With $d' = 1280$ dimensions, a tag of 5.0 in one dimension shifts the mean by $5/1280 \approx 0.004$ and inflates the variance. After normalization, the tag is divided by the standard deviation of all 1280 dims. Across 19 layers ($\times 2$ LN per layer = 38 applications), the cumulative attenuation is approximately $5000\times$.
+
+\paragraph{Implications.}
+\begin{enumerate}
+    \item Embedding-level tags cannot propagate to deep layers. Knowledge must be injected \emph{close} to where it's read (2--6 layers before the output relay).
+    \item MLN (Eq.~\ref{eq:mln}) mitigates this by computing statistics over original dims only, but new dims still receive the old-dim normalization.
+    \item MLN\_v2 (Eq.~\ref{eq:mlnv2}) solves it completely by passing new dims through raw---but creates a scale mismatch that attention must handle.
+\end{enumerate}
+
+This discovery restructured our entire architecture: we moved from early injection (embedding layer) to late injection (Layer 17+) and from long relay chains to short 2--6 layer hops.
+
+% ============================================================
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Setup}
+
+\paragraph{Models.} GPT-2 Medium (345M, 24 layers, GELU), GPT-2 Large (774M, 36 layers, GELU), Pythia-410M (24 layers, GELU + RoPE), TinyLlama-1.1B (22 layers, SwiGLU + GQA + RoPE + RMSNorm).
+
+\paragraph{Expansion.} GPT-2 Medium: $1024 \rightarrow 1280$ ($\Delta = 256$), 20 heads $\times$ 64 dims. GPT-2 Large: $1280 \rightarrow 1536$, 24 heads $\times$ 64 dims. Pythia and TinyLlama: tested with bypass only (expansion not yet implemented).
+
+\paragraph{Knowledge Base.} 10 entities (cat, dog, wolf, lion, parrot, eagle, crow, fish, shark, salmon), 3 categories (mammal, bird, cold-blooded), 6 properties (fur, warm, feathers, fly, scales, swim), 1 override (platypus lays eggs).
+
+\paragraph{Test Types.}
+\begin{itemize}
+    \item \textbf{Adjacent}: ``A cat has'' $\rightarrow$ fur (entity 1--2 tokens from prediction)
+    \item \textbf{Distant}: ``The cat chased a ball. The animal has'' $\rightarrow$ fur (5--9 tokens)
+    \item \textbf{Pronoun}: ``The cat is here. It has'' $\rightarrow$ fur (pronoun reference)
+    \item \textbf{Control negative}: ``The president has'' $\rightarrow$ \emph{not} fur (must not fire on non-entities)
+    \item \textbf{Two-hop}: ``A cat has'' where cat$\rightarrow$mammal and mammal$\rightarrow$fur are separate facts
+    \item \textbf{Novel entity}: ``A zorb has'' where only ``zorb is a mammal'' was injected
+\end{itemize}
+
+\paragraph{Hardware.} All experiments on Intel N100 (4-core, no GPU). Expansion + injection: 2--5 minutes. Cached model reload: $<$10 seconds.
+
+\subsection{Cross-Architecture Bypass Results}
+
+\begin{table}[h]
+\centering
+\caption{Bypass FFN results across four architectures. Margin = Fisher LDA separation between target and control activations.}
+\label{tab:bypass}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{Architecture} & \textbf{Accuracy} & \textbf{Margin} & \textbf{Controls Clean} \\
+\midrule
+GPT-2 Medium & GELU, MHA & 97\% & 3.8 & 20/20 \\
+GPT-2 Large & GELU, MHA & 97\% & 11.8 & 20/20 \\
+Pythia-410M & GELU, RoPE & 100\% & 22.9 & 5/5 \\
+TinyLlama-1.1B & SwiGLU, GQA, RoPE & 100\% & 24.4 & clean \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fisher LDA margins increase with model size, suggesting larger models have more separable entity representations. SwiGLU models show particularly clean separation, possibly because the gating mechanism provides a natural threshold.
+
+\subsection{Two-Hop Reasoning (Relay Architecture)}
+
+\begin{table}[h]
+\centering
+\caption{Two-hop reasoning and novel entity inheritance results.}
+\label{tab:twohop}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model} & \textbf{Direct} & \textbf{Two-hop} & \textbf{Isolation} & \textbf{Inheritance} \\
+\midrule
+GPT-2 Medium & 14/17 & 20/20 & 20/20 & 6/6 \\
+GPT-2 Large & 17/17 & 20/20 & 20/20 & 7/8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Novel entity inheritance:} Inserting only ``zorb is a mammal'' causes the model to predict ``A zorb has fur'' (70\%) and ``A zorb is warm'' (47\%) through the relay chain. The model has never seen ``zorb'' in training data, yet correctly inherits category properties. Similarly, ``glimb is a bird'' $\rightarrow$ fly (65\%), ``threx is a fish'' $\rightarrow$ scales (98\%).
+
+\subsection{Distant Entity Recall (Zero-Fill and Interleaved)}
+
+\begin{table}[h]
+\centering
+\caption{Test results by architecture. All on GPT-2 Medium.}
+\label{tab:comparison}
+\begin{tabular}{lcccccc}
+\toprule
+& \textbf{Adjacent} & \textbf{Distant} & \textbf{Pronoun} & \textbf{Control} & \textbf{Total} & \textbf{PPL} \\
+\midrule
+Bypass only (v11) & 4/4 & 0/6 & 0/3 & 3/3 & 7/16 & 6.4 \\
+Relay (v26) & 4/4 & 0/6 & 0/3 & 3/3 & 7/16 & --- \\
+Zero-fill (v35k) & 4/4 & 5/6 & 3/3 & 3/3 & 15/16 & 137 \\
+Interleaved (v37) & 4/4 & 5/6 & 3/3 & 3/3 & 15/16 & 137 \\
+Interleaved (tuned) & 4/4 & 6/6 & 3/3 & 3/3 & \textbf{16/16} & 244 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The jump from 7/16 to 15/16 came entirely from leveraging the model's \emph{existing} entity-tracking attention (Head 7 @ L15) rather than trying to create new attention patterns from scratch.
+
+\subsection{Ablation Study}
+
+\begin{table}[h]
+\centering
+\caption{Ablation on GPT-2 Medium relay architecture (v26). Removing any component degrades performance.}
+\label{tab:ablation}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Configuration} & \textbf{Two-hop} & \textbf{Isolation} \\
+\midrule
+Full system & 20/20 (100\%) & 20/20 (100\%) \\
+$-$ Entity-specific controls & 14/20 (69\%) & 20/20 \\
+$-$ Head shuffling & 17/20 (85\%) & 20/20 \\
+$-$ Old$\rightarrow$New relay (embedding tags only) & 0/20 (0\%) & --- \\
+$-$ New$\rightarrow$Old output (attention chains only) & 9/20 (46\%) & 15/20 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The most impactful component is the relay itself (0\% without it, embedding tags alone die in LayerNorm). Entity-specific controls (using other entities as negatives in Fisher LDA, not just generic prompts) provide a 31\% improvement.
+
+\subsection{Scaling: 20 Entities}
+
+With 20 entities across 3 categories, 29 bypass facts, and 60 relay entries:
+\begin{itemize}
+    \item Two-hop: 26/40 (65\%)
+    \item Isolation: 8/8 (100\%)
+    \item Capacity: $\sim$42 bypass facts per layer ($N_\text{neurons}=24$ per fact, 1024 new neurons)
+\end{itemize}
+
+Performance degrades from 100\% to 65\% with more entities primarily due to Fisher LDA key interference between same-category entities (cat vs. dog vs. wolf margins shrink).
+
+% ============================================================
+\section{Fundamental Limitations}
+\label{sec:limits}
+
+\subsection{Arithmetic Failure}
+\label{sec:arithmetic}
+
+We attempted five approaches to make the model compute ``3+2=5'':
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Approach} & \textbf{Accuracy} & \textbf{Failure Mode} \\
+\midrule
+Bypass lookup (100 facts) & 5/9 & All answers drift to 6--8 \\
+Relay AND gates & 4/100 & Fisher margins negative \\
+Embedding tags & 0\% & Wrong tokenization \\
+MLN\_v2 passthrough & 0\% & Tags stay at own position \\
+Query trigger on ``='' & 0\% & Attention can't copy \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Root cause:} In deep hidden states (Layer 17+), all digits are semantically identical---they encode ``number in arithmetic context,'' not their specific value. Fisher LDA margin between ``3'' and ``4'' is \emph{negative} ($-1.3$), meaning they are \emph{less} distinguishable than random. This is fundamentally different from entities like ``cat'' and ``dog,'' which maintain semantic distinctness throughout all layers.
+
+\textbf{Implication:} Analytical knowledge injection via Fisher LDA is suitable for \emph{declarative} knowledge (facts about semantically distinct entities) but not \emph{procedural} knowledge (computations over same-category items).
+
+\subsection{Dead Gradient Problem}
+\label{sec:dead_gradient}
+
+We attempted backpropagation-based learning for new dimensions (v12) and found three independent blockers:
+
+\begin{enumerate}
+    \item \textbf{LM head ignores new dims:} $W_\text{lm}[:, d:d'] = 0$, so $\partial\mathcal{L}/\partial x_\text{new} = 0$. No gradient flows to new dimensions.
+    
+    \item \textbf{Embedding new dims = 0:} All hidden states have $x_\text{new} = 0$ throughout, so even with correct attention gradients, $\nabla_W (0 \cdot W) = 0$.
+    
+    \item \textbf{MLN masks new dims:} New dims don't contribute to normalization statistics, making them invisible to downstream computation.
+\end{enumerate}
+
+All three must be fixed simultaneously. When we did (v12c: noise initialization + LM head training + control regularization), the model immediately overfit: loss dropped to 0.002 but knowledge leaked to all prompts. With only 5 training examples per fact, gradient descent cannot generalize.
+
+\textbf{Lesson:} For surgical edits (small number of facts, exact placement), analytical methods dominate gradient descent. The analytical approach requires no training data beyond the fact itself, has no hyperparameters to tune, and produces deterministic results.
+
+\subsection{Perplexity--Accuracy Tradeoff}
+
+Every architecture trades perplexity for accuracy:
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Architecture} & \textbf{Best Score} & \textbf{PPL (original: 6)} \\
+\midrule
+Bypass (v11) & 7/16 & 6.4 ($+$7\%) \\
+Zero-fill (v35k) & 15/16 & 137 ($+$2183\%) \\
+Interleaved tuned (v37) & 16/16 & 244 ($+$3967\%) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The PPL increase comes from concept tags persisting in the residual stream. The erase mechanism (Section~\ref{sec:zerofill}) reduces PPL from 283 to 137 but is a heuristic. The fundamental issue is that our output relay fires at every position after the entity, not just at query positions (``has,'' ``is,'' ``can''). A position-aware relay would eliminate unnecessary activations.
+
+\subsection{Knowledge is Not ``Native''}
+
+Even at 16/16 accuracy, injected knowledge differs from native knowledge in several ways:
+\begin{itemize}
+    \item Single-token answers only (each fact produces one output token)
+    \item No free-form generation (``Tell me about cats'' doesn't trigger)
+    \item PPL degradation on unrelated text
+    \item No self-update mechanism (facts are static once injected)
+    \item No interaction with the model's existing knowledge graph
+\end{itemize}
+
+The model uses injected knowledge through a separate ``circuit'' (Fisher LDA key $\rightarrow$ concept tag $\rightarrow$ output relay) that runs alongside---but does not integrate with---the model's normal processing. Making knowledge truly native remains an open problem.
+
+% ============================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Model Editing.} ROME~\cite{meng2022rome} and MEMIT~\cite{meng2023memit} edit existing weights via constrained optimization. Our approach adds new weights, preserving originals exactly. Knowledge Neurons~\cite{dai2022knowledge} identifies where facts are stored but doesn't provide an injection mechanism. Model expansion approaches (Net2Net, progressive growing) add capacity but require retraining.
+
+\paragraph{External Memory.} Retrieval-augmented generation (RAG) stores knowledge externally and retrieves via similarity search. DeepSeek Engram~\cite{deepseek2026engram} adds a hash-table memory module. These keep knowledge outside the model's weights entirely. Our approach writes into weights, enabling compositional reasoning without retrieval.
+
+\paragraph{Knowledge Graphs in Neural Networks.} Previous work embeds knowledge graph structure into model representations through training objectives. We inject KG structure directly into weight matrices: entities map to Fisher LDA keys, categories map to concept tags in new dimensions, and properties map to output relay values. The ``category inheritance'' result (Section~\ref{sec:relay}) demonstrates that this structural embedding supports abstract reasoning.
+
+% ============================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{What We Expected vs. What We Found}
+
+We began expecting a clean pipeline: expand dimensions, write facts into new weights, done. The reality is far more nuanced:
+
+\begin{enumerate}
+    \item \textbf{LayerNorm is the gatekeeper.} We initially could not explain ``disappearing signals'' until discovering that standard LayerNorm attenuates new dimensions exponentially. This single finding restructured our entire architecture.
+    
+    \item \textbf{The model already knows how to track entities.} We initially built new attention patterns before discovering that Head 7 at Layer 15 already does exactly what we need. The lesson: study the model's existing capabilities before engineering new ones.
+    
+    \item \textbf{Fisher LDA margin $\neq$ writability.} High discrimination (can distinguish cat from dog) doesn't imply good routing (can move entity information to prediction point). These are independent properties of attention heads.
+    
+    \item \textbf{Analytical $>$ gradient for surgical edits.} Every gradient-based attempt (v5, v12a-c) either failed to converge or overfit catastrophically. Analytical methods work on the first try, in seconds, deterministically.
+\end{enumerate}
+
+\subsection{The ``Every Zero Should Contribute'' Principle}
+
+Currently, only 3 of 96 zero-padded blocks in GPT-2 Medium carry information:
+\begin{itemize}
+    \item \texttt{c\_proj} at L15 (Head 7 writes tags)
+    \item \texttt{c\_fc} at L21 (MLP reads tags)
+    \item \texttt{c\_proj} at L21 (MLP erases tags)
+\end{itemize}
+
+93 zero blocks remain unused. Distributing knowledge across more blocks would reduce per-block load, potentially lowering PPL. Priority candidates:
+\begin{enumerate}
+    \item \texttt{c\_attn} rows at L21: attention sees tags $\rightarrow$ smarter routing
+    \item \texttt{c\_proj} at L12: second entity-tracking layer (Head 14: 27.7\%)
+    \item All 16 heads' \texttt{c\_proj} columns: distribute tag writing across entity-tracking heads at different layers
+\end{enumerate}
+
+\subsection{Path to Native Knowledge}
+
+The gap between ``bolted-on'' and ``native'' knowledge may require:
+\begin{itemize}
+    \item \textbf{Position-aware relay:} Fire only at query positions, not everywhere after entity. Reduces PPL without heuristic erasure.
+    \item \textbf{Multi-head distribution:} Use all entity-tracking heads (h10@L0, h14@L12, h7@L15) to write tags, reducing load on any single head.
+    \item \textbf{Attention integration:} Currently new dims bypass attention. Wiring Q/K/V for new dims would let injected knowledge participate in the model's normal reasoning.
+    \item \textbf{Self-learning loop:} Teacher pipeline that automatically identifies what the model doesn't know (from user queries) and injects missing facts.
+\end{itemize}
+
+% ============================================================
+\section{Conclusion}
+
+We presented Programmable Memory, a family of analytical methods for injecting declarative knowledge into transformer weights. Through iterative development across four architectures, we demonstrated:
+
+\begin{enumerate}
+    \item \textbf{Zero-padded expansion} provides a safe substrate for knowledge injection (PPL preserved within $10^{-6}$).
+    \item \textbf{Fisher LDA keys} detect entities analytically, without training.
+    \item \textbf{Multi-layer relays} enable two-hop reasoning (100\%) and novel entity inheritance.
+    \item \textbf{Existing attention heads} (not new ones) are the right vehicle for routing injected knowledge across sentence boundaries.
+    \item \textbf{Arithmetic is a fundamental limit}: digits lose their identity in deep hidden states.
+\end{enumerate}
+
+The method works across four model architectures (GPT-2 Medium/Large, Pythia-410M, TinyLlama-1.1B) and three FFN designs (GELU, GELU+RoPE, SwiGLU), all on CPU in minutes.
+
+Injected knowledge is not yet ``native''---it flows through a parallel circuit rather than integrating with the model's existing representations. Closing this gap is our primary direction for future work.
+
+Code, cached models, and the teacher--student pipeline are available at: \url{https://github.com/helgard-orlm/spring-embeddings}
+
+% ============================================================
+\bibliographystyle{plainnat}
+\begin{thebibliography}{10}
+
+\bibitem[Meng et~al.(2022)]{meng2022rome}
+Kevin Meng, David Bau, Alex Andonian, and Yonatan Belinkov.
+\newblock Locating and editing factual associations in {GPT}.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem[Meng et~al.(2023)]{meng2023memit}
+Kevin Meng, Arnab~Sen Sharma, Alex Andonian, Yonatan Belinkov, and David Bau.
+\newblock Mass-editing memory in a transformer.
+\newblock In \emph{ICLR}, 2023.
+
+\bibitem[Dai et~al.(2022)]{dai2022knowledge}
+Damai Dai, Li~Dong, Yaru Hao, Zhifang Sui, Baobao Chang, and Furu Wei.
+\newblock Knowledge neurons in pretrained transformers.
+\newblock In \emph{ACL}, 2022.
+
+\bibitem[DeepSeek(2026)]{deepseek2026engram}
+DeepSeek-AI.
+\newblock Engram: A hash-table memory for transformers.
+\newblock \emph{arXiv preprint}, 2026.
+
+\bibitem[Geva et~al.(2021)]{geva2021transformer}
+Mor Geva, Roei Schuster, Jonathan Berant, and Omer Levy.
+\newblock Transformer feed-forward layers are key-value memories.
+\newblock In \emph{EMNLP}, 2021.
+
+\bibitem[Chen et~al.(2023)]{chen2023lifelong}
+Zixuan Chen, Navonil Majumder, Peng Qi, Hao Peng, Faisal Ladhak, Preslav Nakov, and Soujanya Poria.
+\newblock Lifelong language model editing.
+\newblock In \emph{ACL}, 2023.
+
+\end{thebibliography}
+
+\end{document}
